@@ -280,7 +280,8 @@ input,select,textarea{font-family:inherit; font-size:13px;}
           </div>
           <button class="btn btn-primary" id="btnGenerate">メモから叩きを生成</button>
           <div class="hint">
-            <b>日付＋内容</b>を1行ずつ書いてください（例：<code>8月21日　見積提出</code>／<code>8月1〜12日　図面UP</code>）。<br>
+            <b>日付＋内容</b>を1行ずつ書いてください（例：<code>8月21日　見積提出</code>／<code>8月1〜12日　図面UP</code>）。書く順番は自由です。<br>
+            全角数字、<code>9月末</code>・<code>10月上旬〜中旬</code>、終了日のない<code>9/28〜 内装工事</code>、1行にまとめた<code>着工9/28、引渡し11/16</code>も読み取ります。1年を超える案件は<code>2027年1月15日</code>のように年を書くと確実です。<br>
             前後の予定から作業期間を補います。上の例なら「8/1〜11 図面作成期間」「8/12 図面UP」「8/13〜20 見積期間」「8/21 見積提出」に展開されます。<br>
             オープン日だけでも、引渡し・着工・準備期間を逆算して叩きを作ります。生成後は下の表で自由に修正できます。
           </div>
@@ -354,167 +355,544 @@ function esc(s){
 }
 
 /* ================= メモ解析 → 叩き生成 ================= */
-function parseMemo(memo){
-  const events = [];
-  let nameGuess = "";
-  const lines = memo.split(/\r?\n/)
-    .map(l=>l.replace(/[（(][月火水木金土日祝][)）]/g,"")
-             .replace(/^[\s\-\u2013\u2014\u2015\u30fb*+\u25cf\u25cb\u25a0\u25a1\u25c6\u25b6>\uff1e]+/,"")
-             .trim())
-    .filter(l=>l && !/^[\u203b*\uff0a]/.test(l));
-  const fullDateRe = /(?:(\d{4})[\/年])?(\d{1,2})[\/月](\d{1,2})日?/;
-  const monthOnlyRe = /(?:(\d{4})年)?(\d{1,2})月(上旬|中旬|下旬)?/;
+const JOIN_SRC = "(?:〜|~|～|-|ー|–|—|―|‐|−|→|⇒|➡|から|より)";
+const JOIN_ONLY_RE = new RegExp("^\\s*" + JOIN_SRC + "\\s*$");
+const SHORT_END_RE = new RegExp("^\\s*" + JOIN_SRC + "\\s*(\\d{1,2})(?:日|(?![\\d\\/月:：名人台個件枚本坪㎡万円時分階F%％.回社箇ヶか週]))");
+const QUAL_SRC = "(上旬|中旬|下旬|初旬|初め|はじめ|初頭|頭(?!金)|前半|半ば|中頃|中ごろ|後半|末日|末|いっぱい|一杯|第[1-5]週目?|[1-5]週目)";
+const MILESTONE_CATS = ["open","handover","kickoff","completion"];
 
-  for(const line of lines){
-    const rangeM = line.match(/((?:\d{4}[\/年])?\d{1,2}[\/月]\d{1,2}日?)\s*[〜~～\-ー–—]\s*((?:\d{4}[\/年])?\d{1,2}[\/月]\d{1,2}日?)/);
-    // 「8月1〜12日」「8/1〜12」のように後半の月を省略した書き方
-    const shortRangeM = rangeM ? null
-      : line.match(/(?:(\d{4})[\/年])?(\d{1,2})[\/月](\d{1,2})日?\s*[〜~～\-ー–—]\s*(\d{1,2})日?(?![\/月])/);
-    const fullM = line.match(fullDateRe);
-    const monthM = line.match(monthOnlyRe);
-    let ev = null;
-    if(rangeM){
-      const a = rangeM[1].match(fullDateRe), b = rangeM[2].match(fullDateRe);
-      ev = {kind:"range",
-        y1:a[1]?+a[1]:null, m1:+a[2], d1:+a[3],
-        y2:b[1]?+b[1]:null, m2:+b[2], d2:+b[3],
-        text: line.replace(rangeM[0],"").trim()};
-    }else if(shortRangeM){
-      const y = shortRangeM[1] ? +shortRangeM[1] : null;
-      ev = {kind:"range",
-        y1:y, m1:+shortRangeM[2], d1:+shortRangeM[3],
-        y2:y, m2:+shortRangeM[2], d2:+shortRangeM[4],
-        text: line.replace(shortRangeM[0],"").trim()};
-    }else if(fullM){
-      ev = {kind:"date", y1:fullM[1]?+fullM[1]:null, m1:+fullM[2], d1:+fullM[3],
-        text: line.replace(fullM[0],"").trim()};
-    }else if(monthM && /月/.test(line)){
-      ev = {kind:"month", y1:monthM[1]?+monthM[1]:null, m1:+monthM[2], jun:monthM[3]||null,
-        text: line.replace(monthM[0],"").trim()};
-    }
-    if(ev){
-      ev.text = ev.text
-        .replace(/^[\s\-\u2013\u2014\u2015\u30fb:：、,]+/,"")
-        .replace(/[\s:：、,]+$/,"")
-        .trim();
-      const t = ev.text;
-      ev.cat =
-        (/(オープン|open|開業|開店)/i.test(t) && !/(準備|前日|直前|に向け)/.test(t)) ? "open" :
-        /(引き?渡し?|引渡)/.test(t) ? "handover" :
-        /(着工|施工開始|工事開始)/.test(t) ? "kickoff" :
-        /(竣工|完工)/.test(t) ? "completion" :
-        /(協議|設計|デザイン|説明会)/.test(t) ? "design" :
-        /(図面|着工前|準備|発注|申請|届出)/.test(t) ? "prep" : "other";
-      events.push(ev);
-    }else if(!nameGuess && !/^[\d\s\/:年月日〜~～\-]+$/.test(line)){
-      nameGuess = line;
-    }
-  }
-  return {events, nameGuess};
+/* 全角英数・和暦・曜日・行頭記号などを解析しやすい形に揃える */
+function normalizeLine(raw){
+  return String(raw)
+    .replace(/[０-９Ａ-Ｚａ-ｚ]/g, c=>String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+    .replace(/／/g,"/").replace(/．/g,".").replace(/－/g,"-").replace(/[　\t]/g," ")
+    .replace(/[㈪㈫㈬㈭㈮㈯㈰㈷]/g," ")
+    .replace(/(^|[^\d.\/])(\d{1,2})\.(\d{1,2})(?=\s*[（(]\s*[月火水木金土日])/g, "$1$2/$3")
+    .replace(/[（(]\s*[月火水木金土日祝休](?:曜日?)?(?:\s*[・\/、,]\s*[月火水木金土日祝休](?:曜日?)?)*\s*[)）]/g, " ")
+    .replace(/(?:令和|R)\s*(元|\d{1,2})\s*年/g, (_,n)=>(2018 + (n==="元" ? 1 : +n)) + "年")
+    .replace(/(^|[^A-Za-z\d])R(\d{1,2})[.\/](?=\d{1,2}[.\/]\d{1,2})/g, (_,p,n)=>p + (2018 + +n) + "/")
+    .replace(/^[\s\-–—―・*+●○◎■□◆◇▶▷►✓✔☑>＞→⇒]+/, "")
+    .replace(/^(?:[（(]\d{1,2}[)）]|\d{1,2}[)）]|\d{1,2}\.(?!\d)|[①-⑳])\s*/, "")
+    .trim();
 }
 
-function evDay(ev){
-  if(ev.kind === "month"){
-    return ev.jun==="上旬" ? 5 : ev.jun==="中旬" ? 15 : ev.jun==="下旬" ? 25 : 15;
+/* 行の中から日付表現を拾う。月・日として成り立たない数字（30/45 など）は日付にしない */
+function scanDates(s, curYear){
+  const out = [];
+  const okMD = (m,d)=> m>=1 && m<=12 && d>=1 && d<=daysInMonth(2024,m);
+  const run = (re, prio, make)=>{
+    re.lastIndex = 0;
+    let m;
+    while((m = re.exec(s))){
+      const t = make(m, m.index>0 ? s[m.index-1] : "");
+      if(t){ t.i = m.index; t.j = m.index + m[0].length; t.prio = prio; out.push(t); }
+    }
+  };
+  const NU = "(?![\\d日週回階名人件台本枚個店号期次ヶかカヵ時分F\\/.坪㎡万円%％])";
+  const ymd = (m,b)=> !/[\d\/.\-]/.test(b) && okMD(+m[2],+m[3]) ? {y:+m[1], m:+m[2], d:+m[3]} : null;
+  const md = (m,b)=> !/[\d\/.]/.test(b) && okMD(+m[1],+m[2]) ? {y:null, m:+m[1], d:+m[2]} : null;
+  run(/(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})(?!\d)/g, 1, ymd);
+  run(/(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日/g, 1, ymd);
+  run(new RegExp("(\\d{4})年\\s*(\\d{1,2})月(\\d{1,2})" + NU, "g"), 1, ymd);
+  run(/(\d{2})\/(\d{1,2})\/(\d{1,2})(?![\d\/])/g, 2, (m,b)=>{
+    const y = 2000 + +m[1];
+    return !/[\d\/.]/.test(b) && Math.abs(y-curYear)<=5 && okMD(+m[2],+m[3]) ? {y, m:+m[2], d:+m[3]} : null;
+  });
+  run(/(\d{1,2})\/(\d{1,2})(?![\d\/])/g, 3, md);
+  run(/(\d{1,2})月\s*(\d{1,2})日/g, 3, md);
+  run(new RegExp("(\\d{1,2})月(\\d{1,2})" + NU, "g"), 3, md);
+  run(new RegExp("(?:(\\d{4})年\\s*)?(\\d{1,2})月(?!曜|額|間|分|次|刊|数|以内|号|極|々)\\s*" + QUAL_SRC + "?", "g"), 4, (m,b)=>{
+    if(/\d/.test(b) || +m[2]<1 || +m[2]>12) return null;
+    const y = m[1] ? +m[1] : null;
+    return m[3]==="末日" ? {y, m:+m[2], d:31} : {y, m:+m[2], d:null, q:m[3]||null};
+  });
+  run(/(\d{4})\/(\d{1,2})(?![\/\d.])/g, 5, (m,b)=>
+    !/[\d\/.]/.test(b) && +m[2]>=1 && +m[2]<=12 && Math.abs(+m[1]-curYear)<=10 ? {y:+m[1], m:+m[2], d:null, q:null} : null);
+  out.sort((a,b)=> a.i-b.i || a.prio-b.prio || (b.j-b.i)-(a.j-a.i));
+  const res = [];
+  let end = -1;
+  for(const t of out){ if(t.i >= end){ res.push(t); end = t.j; } }
+  return res;
+}
+
+/* 上旬・月末などの幅：[開始日, 終了日, 代表日] */
+function qualRange(q, y, m){
+  const last = daysInMonth(y, m);
+  if(!q) return [1, last, 15];
+  if(q==="上旬" || q==="初旬") return [1, 10, 5];
+  if(/^(初め|はじめ|初頭|頭)$/.test(q)) return [1, 5, 1];
+  if(/^(中旬|半ば|中頃|中ごろ)$/.test(q)) return [11, 20, 15];
+  if(q==="下旬") return [21, last, 25];
+  if(q==="末") return [last-4, last, last];
+  if(q==="前半") return [1, 15, 8];
+  if(q==="後半") return [16, last, 23];
+  const w = q.match(/([1-5])週/);
+  if(w){ const s = Math.min((+w[1]-1)*7+1, last); return [s, Math.min(s+6,last), Math.min(s+3,last)]; }
+  return [1, last, 15];
+}
+function mkDate(y, m, d){ return new Date(y, m-1, Math.min(d, daysInMonth(y,m))); }
+function tokLabel(t){ return t.d != null ? t.m+"/"+t.d : t.m+"月"+(t.q||""); }
+
+/* 日付表現を「1日・期間・開始のみ・終了のみ」にまとめる */
+function buildExprs(s, toks){
+  const ex = [];
+  const eatMade = e=>{ const m = s.slice(e.j).match(/^\s*(?:まで|迄)(?!に)/); if(m) e.j += m[0].length; };
+  for(let k=0; k<toks.length; k++){
+    const a = toks[k], nx = toks[k+1];
+    const e = {i:a.i, j:a.j, a, b:null, kind: a.d==null ? "month" : "date"};
+    if(nx){
+      const mid = s.slice(a.j, nx.i);
+      const bare = /^\s+$/.test(mid)
+        && (/^[\s【\[（(「『]*$/.test(s.slice(0,a.i)) || /^[\s】\]）)」』。.]*$/.test(s.slice(nx.j)))
+        && !/^\s*(?:から|より|に変更|へ変更)/.test(s.slice(nx.j));
+      if(JOIN_ONLY_RE.test(mid) || bare){
+        e.b = nx; e.j = nx.j; e.kind = "range"; k++;
+        eatMade(e); ex.push(e); continue;
+      }
+    }
+    const aft = s.slice(a.j);
+    if(a.d != null){
+      const m = aft.match(SHORT_END_RE);
+      if(m && +m[1] > a.d && +m[1] <= daysInMonth(2024, a.m)){
+        e.b = {y:a.y, m:a.m, d:+m[1]}; e.j = a.j + m[0].length; e.kind = "range";
+        eatMade(e); ex.push(e); continue;
+      }
+    }
+    if(a.d != null){
+      // 「8/21,22 現調」「3/14・15 夜間工事」のように日を並べた書き方
+      const list = aft.match(/^(?:\s*[,、・]\s*\d{1,2}日?(?![\d\/月:：名人台個件枚本坪㎡万円時分階F%％.回社箇ヶか週]))+/);
+      if(list){
+        const ds = list[0].match(/\d{1,2}/g).map(Number);
+        let ok = true, p = a.d;
+        for(const d of ds){ if(d <= p || d > daysInMonth(2024, a.m)) ok = false; p = d; }
+        if(ok){ e.days = ds; e.j = a.j + list[0].length; ex.push(e); continue; }
+      }
+    }
+    if(a.d == null){
+      // 「10月上旬〜中旬」のように後半の月を省いた書き方
+      const m = aft.match(new RegExp("^\\s*" + JOIN_SRC + "\\s*" + QUAL_SRC));
+      if(m){
+        e.b = m[1]==="末日" ? {y:a.y, m:a.m, d:31} : {y:a.y, m:a.m, d:null, q:m[1]};
+        e.j = a.j + m[0].length; e.kind = "range";
+        eatMade(e); ex.push(e); continue;
+      }
+    }
+    let m2;
+    const prevEnd = ex.length ? ex[ex.length-1].j : 0;
+    const lead = s.slice(prevEnd, a.i).match(/[〜~～]\s*$/);
+    if((m2 = aft.match(/^\s*(?:〜|~|～|から|より)(?!\s*\d)/))){ e.kind = "from"; e.j = a.j + m2[0].length; }
+    else if((m2 = aft.match(/^\s*(?:まで|迄)(?!に)/))){ e.kind = "until"; e.j = a.j + m2[0].length; }
+    else if(lead){ e.kind = "until"; e.i = a.i - lead[0].length; }
+    ex.push(e);
   }
-  return ev.d1;
+  return ex;
+}
+
+function cleanText(t){
+  return String(t)
+    .replace(/[（(]\s*[)）]|【\s*】|\[\s*\]|「\s*」/g, " ")
+    .replace(/^\s*[】\]）)」』]+|[【\[（(「『]+\s*$/g, "")
+    .replace(/^[\s\-–—―・:：、,，。.|｜]+/, "")
+    .replace(/^[月火水木金土日]曜日?\s*/, "")
+    .replace(/^[\s:：、,，]+/, "")
+    .replace(/(?:です|となります|になります|でお願い(?:いた|致)?します)[。.]?$/, "")
+    .replace(/[\s:：、,，。]+$/, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function classify(t){
+  const s = String(t).replace(/\s/g, "");
+  if(/(プレ|ソフト|仮|試験|テスト)(オープン|OPEN)|レセプション|内覧会|試食会/i.test(s)) return "other";
+  if(/(オープン|OPEN|開業|開店|開院|開所|開園|営業開始)/i.test(s)
+     && !/(準備|前日|直前|に向け)/.test(s)
+     && !/(オープン|OPEN|開業|開店|開院|開所|開園)日?の?(前|後|まで|告知|記念|セール|イベント|キャンペーン|景品|販促|スタッフ|研修|ツール|祝|届)/i.test(s)) return "open";
+  if(/(引き?渡し?|引渡)/.test(s) && !/(引き?渡し?|引渡)(前|後|準備|書類|まで|に向け)/.test(s)){
+    return /(物件|鍵|スケルトン|貸主|オーナー|区画|現況|テナント|居抜|ビル側|管理会社|[ABＡＢ甲乙]工事)/.test(s) ? "other" : "handover";
+  }
+  if(/(着工|施工開始|工事開始|工事着手|現場着手)/.test(s) && !/(着工|施工開始|工事開始|工事着手|現場着手)(前|準備|届|会議|まで|に向け|式|時)/.test(s)) return "kickoff";
+  if(/(竣工|完工|工事完了)/.test(s) && !/(竣工|完工|工事完了)(検査|確認|写真|図|書類|清掃|前|後)/.test(s)) return "completion";
+  if(/(協議|設計|デザイン|説明会)/.test(s)) return "design";
+  if(/(図面|着工前|準備|発注|申請|届出)/.test(s)) return "prep";
+  return "other";
+}
+const PRE_RE = /(内見|現調|現地調査|採寸|契約|設計|見積|図面|プラン|レイアウト)/;
+
+function guessName(line){
+  let s = line.replace(/^[【\[「『<＜]+|[】\]」』>＞]+$/g, "").trim();
+  if(!s || s.length > 40 || /^[\d\s\/:年月日〜~～\-]+$/.test(s)) return "";
+  if(/(お疲れ|おつかれ|お世話|よろしく|宜しく|下記|以下|ください|下さい|ます[。.!！]?$|です[。.!！]?$|でした[。.]?$|[。？?]$|^各位|(様|さん|さま|殿)[、,]?$)/.test(s)) return "";
+  if(/^(共有|連絡|報告|確認|メモ|memo|予定|日程|概要|備考)[:：]?$/i.test(s)) return "";
+  if(/^(席数|坪数|面積|予算|金額|費用|担当|住所|TEL|電話|連絡先|備考|注意|定休)/i.test(s)) return "";
+  if(s.split(/[\s,|｜]+/).every(w=>/^(No\.?|作業名?|項目|内容|日付|日程|開始日?|終了日?|完了日?|期間|担当者?|備考|工程|工種|タスク)$/i.test(w))) return "";   // 表の見出し行
+  return s.replace(/\s*(?:の|:|：)?(?:全体|マスター|概略|大日程)?\s*(?:スケジュール|工程表?|日程)(?:（[^）]*）|\([^)]*\))?(?:について|の件|です)?[:：]?$/, "").trim();
+}
+
+function parseMemo(memo, today){
+  const curYear = (today || new Date()).getFullYear();
+  const events = [], skipped = [];
+  let nameGuess = "", nameStrong = false, durDays = null;
+  let ctxYear = null, ctxYearMonth = null;      // 「2026年」のような年だけの行
+  let ctxMonth = null, ctxDay = 0, ctxHeader = false;   // 「8月」見出しや直前の予定の月
+  let pending = null;   // 日付だけの行。次の行が内容なら結び付ける
+
+  const makeEvent = (ex, before, after)=>{
+    after = after.replace(/^\s*中(?=[\sにはで、]|$)/, "").replace(/^(?:頃|ごろ|ころ)/, "").replace(/^(?:までには|までに|迄に|には|に|は)(?![ぁ-ん])/, "");
+    before = before.replace(/[\s:：=＝]+$/, "").replace(/(?:は|が|を|の)$/, "");
+    const text = cleanText(before + " " + after);
+    const ev = {kind:ex.kind, a:ex.a, b:ex.b, text, y1:ex.a.y || null};
+    if(ex.days && ex.days[ex.days.length-1] - ex.a.d === ex.days.length){
+      ev.kind = "range"; ev.b = {y:ex.a.y, m:ex.a.m, d:ex.days[ex.days.length-1]};   // 連続した日は期間に
+    }else if(ex.days){
+      ev.more = ex.days;
+    }
+    if(ex.kind==="range" && !ex.b.y && ex.b.d != null && ex.a.d != null && ex.a.m===ex.b.m && ex.b.d < ex.a.d){
+      ev.a = ex.b; ev.b = ex.a;   // 同じ月で前後が逆（書き間違い）
+    }
+    if(ev.kind==="range" && ev.a.d != null && ev.a.d===ev.b.d && ev.a.m===ev.b.m && (ev.a.y||0)===(ev.b.y||ev.a.y||0)){
+      ev.kind = "date"; ev.b = null;   // 開始と終了が同じ日
+    }
+    if(!ev.y1 && ev.b && ev.b.y){
+      const ka = ev.a.m*100 + (ev.a.d||1), kb = ev.b.m*100 + (ev.b.d||28);
+      ev.y1 = ka <= kb ? ev.b.y : ev.b.y - 1;
+    }
+    if(!ev.y1 && ctxYear){
+      if(ctxYearMonth != null && ev.a.m < ctxYearMonth - 6) ctxYear++;   // 見出しの年のまま年をまたいだ
+      ctxYearMonth = ev.a.m;
+      ev.y1 = ctxYear;
+    }
+    ev.cat = classify(text);
+    ev.pre = PRE_RE.test(text);
+    return ev;
+  };
+
+  for(const raw of memo.split(/\r?\n/)){
+    let line = normalizeLine(raw);
+    if(!line || /^[※＊]/.test(line) || /^注[)）:：]/.test(line) || /https?:\/\//.test(line)) continue;
+
+    let m = line.match(/^(?:案件名|物件名|店舗名|店名|現場名|工事名|工事件名|件名|プロジェクト名?|PJ名?)\s*[:：]\s*(.+)$/);
+    if(m && !scanDates(m[1], curYear).length){ nameGuess = m[1].trim(); nameStrong = true; continue; }
+
+    m = line.match(/^[【\[（(<＜]?\s*(\d{4})\s*年度?\s*[】\])）>＞]?$/);
+    if(m){ ctxYear = +m[1]; ctxYearMonth = null; pending = null; continue; }
+
+    // 「21日 見積提出」「3〜5日 採寸」のように月を省いた行は、直前の月を補う
+    let dayOnly = false;
+    if(ctxMonth != null){
+      const dm = line.match(/^(\d{1,2})日(?![間目分程以前後々])/)
+        || line.match(new RegExp("^(\\d{1,2})(?=\\s*" + JOIN_SRC + "\\s*\\d{1,2}日)"));
+      if(dm && +dm[1] >= 1 && +dm[1] <= 31){
+        if(!ctxHeader && +dm[1] < ctxDay){ ctxMonth = ctxMonth % 12 + 1; }
+        line = ctxMonth + "月" + line; dayOnly = true;
+      }
+    }
+
+    const all = scanDates(line, curYear);
+    if(!all.length){
+      const dur = line.match(/工期\s*[:：は]?\s*約?\s*(\d+(?:\.\d+)?)\s*(日|営業日|週|ヶ月|か月|カ月|ヵ月|ケ月|箇月)/);
+      if(dur){
+        durDays = Math.round(+dur[1] * (dur[2]==="週" ? 7 : /月/.test(dur[2]) ? 30 : 1));
+        pending = null; continue;
+      }
+      if(pending){
+        const ev = pending.ev;
+        ev.text = cleanText(line); ev.cat = classify(ev.text); ev.pre = PRE_RE.test(ev.text);
+        if(pending.header) events.push(ev);
+        pending = null; continue;
+      }
+      if(/(\d\s*(?:日|月|週|\/|ヶ月|か月|カ月)|来週|今週|再来週|来月|今月|再来月|年明け|年内|月末|GW|ゴールデンウィーク|お盆|未定)/.test(line)){ skipped.push(line); continue; }
+      if(!nameGuess && !nameStrong && !events.length) nameGuess = guessName(line);
+      continue;
+    }
+    pending = null;
+
+    // かっこの外に日付があれば、かっこ内の日付は補足として本文に残す
+    const depth = [];
+    let dp = 0;
+    for(let i=0; i<line.length; i++){
+      if(/[（(]/.test(line[i])) dp++;
+      depth[i] = dp;
+      if(/[)）]/.test(line[i])) dp = Math.max(0, dp-1);
+    }
+    const outer = all.filter(t=>depth[t.i]===0);
+    const toks = outer.length ? outer : all;
+    const exprs = buildExprs(line, toks);
+
+    // 「8月」だけの行は見出し（続く「3日 内見」などの月）として扱う
+    if(exprs.length===1 && exprs[0].kind==="month" && !exprs[0].a.q
+       && !cleanText(line.slice(0,exprs[0].i) + " " + line.slice(exprs[0].j))){
+      const a = exprs[0].a;
+      ctxMonth = a.m; ctxDay = 0; ctxHeader = true;
+      if(a.y){ ctxYear = a.y; ctxYearMonth = a.m; }
+      pending = {ev: makeEvent(exprs[0], "", ""), header:true};
+      continue;
+    }
+
+    const made = [];
+    if(exprs.length===1){
+      const e = exprs[0];
+      made.push(makeEvent(e, line.slice(0,e.i), line.slice(e.j)));
+    }else{
+      // 1行に複数の予定：「着工9/28、引渡し11/16」「9/28 着工、11/16 引渡し」
+      const dateFirst = /^[\s【\[（(「『]*$/.test(line.slice(0, exprs[0].i));
+      exprs.forEach((e,k)=>{
+        if(dateFirst){
+          const to = k+1 < exprs.length ? exprs[k+1].i : line.length;
+          made.push(makeEvent(e, "", line.slice(e.j, to)));
+        }else{
+          const from = k ? exprs[k-1].j : 0;
+          let label = line.slice(from, e.i);
+          if(k===0){
+            // 先頭の語が案件名のとき（「〇〇店 着工9/28、…」）
+            const sp = label.trim().match(/^(.+)\s+(\S+)$/);
+            if(sp && !nameGuess && !nameStrong && classify(sp[1])==="other" && !PRE_RE.test(sp[1])){ nameGuess = sp[1].trim(); label = sp[2]; }
+          }
+          made.push(makeEvent(e, label, k===exprs.length-1 ? line.slice(e.j) : ""));
+        }
+      });
+    }
+    for(const ev of made){
+      events.push(ev);
+      for(const d of ev.more || []) events.push(Object.assign({}, ev, {a:Object.assign({}, ev.a, {d}), more:null}));
+    }
+    const lastTok = made[made.length-1].b || made[made.length-1].a;
+    ctxMonth = lastTok.m; ctxDay = lastTok.d || 0;
+    if(!dayOnly) ctxHeader = false;
+    if(made.length===1 && !made[0].text) pending = {ev:made[0], header:false};
+  }
+  return {events, nameGuess, durDays, skipped};
+}
+
+function evKey(ev){
+  const a = ev.a;
+  if(a.d != null) return a.m*100 + a.d;
+  const r = qualRange(a.q, 2024, a.m);
+  return a.m*100 + (ev.kind==="month" ? r[2] : ev.kind==="until" ? r[1] : r[0]);
 }
 function assignYear(ev, year){
-  ev.date1 = new Date(year, ev.m1-1, evDay(ev));
-  if(ev.kind === "range"){
-    let y2 = ev.y2 || year;
-    let d2 = new Date(y2, ev.m2-1, ev.d2);
-    if(d2 < ev.date1) d2 = new Date(y2+1, ev.m2-1, ev.d2);
+  const a = ev.a;
+  if(a.d != null){
+    ev.date1 = ev.pStart = ev.pEnd = mkDate(year, a.m, a.d);
+  }else{
+    const r = qualRange(a.q, year, a.m);
+    ev.pStart = new Date(year, a.m-1, r[0]);
+    ev.pEnd = new Date(year, a.m-1, r[1]);
+    ev.date1 = ev.kind==="month" ? new Date(year, a.m-1, r[2]) : ev.kind==="until" ? ev.pEnd : ev.pStart;
+  }
+  ev.date2 = null;
+  if(ev.kind==="range"){
+    const b = ev.b;
+    const mk = y=> b.d != null ? mkDate(y, b.m, b.d) : new Date(y, b.m-1, qualRange(b.q, y, b.m)[1]);
+    let d2 = mk(b.y || year);
+    if(!b.y && d2 < ev.date1) d2 = mk(year+1);
+    if(d2 < ev.date1) d2 = ev.date1;
     ev.date2 = d2;
   }
 }
-
-/* メモは基本的に日付順に書かれる前提で、
-   オープン日（無ければ先頭行）を基準に前後へ年を割り当てる。 */
-function resolveYears(events, today){
-  if(!events.length) return null;
-  const openIdx = events.findIndex(e=>e.cat==="open");
-  const anchorIdx = openIdx >= 0 ? openIdx : 0;
-  const a = events[anchorIdx];
-
-  if(a.y1){
-    assignYear(a, a.y1);
-  }else{
-    const y = today.getFullYear();
-    let best = y, bestScore = Infinity;
-    for(const yy of [y-1, y, y+1]){
-      const d = new Date(yy, a.m1-1, evDay(a));
-      const diff = (d - today) / 86400000;
-      const score = diff >= -31 ? diff : 1000000 + Math.abs(diff);
-      if(score < bestScore){ bestScore = score; best = yy; }
-    }
-    assignYear(a, best);
-  }
-
-  // 基準より前の行：直後の予定を追い越さない最大の年
-  for(let i = anchorIdx - 1; i >= 0; i--){
-    const ev = events[i], nextD = events[i+1].date1;
-    if(ev.y1){ assignYear(ev, ev.y1); continue; }
-    let y = nextD.getFullYear(), guard = 0;
-    assignYear(ev, y);
-    while(ev.date1 > nextD && guard++ < 3){ assignYear(ev, --y); }
-  }
-  // 基準より後の行：直前の予定より前に戻らない最小の年
-  for(let i = anchorIdx + 1; i < events.length; i++){
-    const ev = events[i], prevD = events[i-1].date1;
-    if(ev.y1){ assignYear(ev, ev.y1); continue; }
-    let y = prevD.getFullYear(), guard = 0;
-    assignYear(ev, y);
-    while(ev.date1 < prevD && guard++ < 3){ assignYear(ev, ++y); }
-  }
-
-  return openIdx >= 0 ? events[openIdx].date1 : null;
+function evEnd(ev){ return ev.date2 || (ev.kind==="month" ? ev.pEnd : ev.date1); }
+const byDate = (a,b)=> a.date1 - b.date1;
+function mainOpen(events){
+  const opens = events.filter(e=>e.cat==="open");
+  return opens.find(e=>/グランド/.test(e.text)) || opens.slice().sort(byDate)[0] || null;
 }
 
-function generateFromMemo(memo){
-  const today = new Date();
-  const {events, nameGuess} = parseMemo(memo);
-  const warnings = [];
-  const openDate = resolveYears(events, today);
+/* 並びとして不自然な点を数える（年の割り当て候補の比較用） */
+function orderViolations(events){
+  let v = 0;
+  const open = mainOpen(events);
+  const kick = events.filter(e=>e.cat==="kickoff").sort(byDate)[0];
+  if(open){
+    let after = 0, total = 0;
+    for(const e of events){
+      if(e===open) continue;
+      total++;
+      if(e.date1 > open.date1){
+        after++;
+        if(["kickoff","handover","completion","design","prep"].includes(e.cat) || e.pre) v += 1;
+      }
+    }
+    if(total && after > total/2) v += 2;
+  }
+  if(kick){
+    const hands = events.filter(e=>e.cat==="handover");
+    if(hands.length && !hands.some(h=>h.date1 >= kick.date1)) v += 1;
+    for(const e of events){
+      if(e.cat==="completion" && e.date1 < kick.date1) v += 1;
+      if(e.pre && e.date1 > kick.date1) v += 0.5;
+    }
+  }
+  return v;
+}
 
-  const evOpen = events.find(e=>e.cat==="open");
-  const evHand = events.find(e=>e.cat==="handover");
-  const evKick = events.find(e=>e.cat==="kickoff");
-  const evComp = events.find(e=>e.cat==="completion");
+/* 年が書かれていない日付に年を割り当てる。
+   メモの順番（日付順）を基本にしつつ、オープン日を先頭に書いたメモや順不同のメモは
+   「全体が最も短く収まり、着工→引渡し→オープンの順が崩れない」並びを採用する。 */
+function resolveYears(events, today){
+  const n = events.length;
+  if(!n) return;
+  const Y0 = today.getFullYear();
+  const keys = events.map(evKey);
+  const firstExp = events.findIndex(e=>e.y1);
+
+  const align = off=>{
+    if(firstExp >= 0){
+      const base = events[firstExp].y1 - off[firstExp];
+      return events.map((e,i)=> e.y1 || base + off[i]);
+    }
+    // 基準：オープン日（無ければ最後の予定）が今日より大きく過去にならない最も近い年
+    const opens = events.map((e,i)=>e.cat==="open" ? i : -1).filter(i=>i>=0);
+    let ai = opens.find(i=>/グランド/.test(events[i].text));
+    if(ai == null) ai = opens.length ? opens[0] : -1;
+    let slack = 31;
+    if(ai < 0){
+      slack = 7; ai = 0;
+      for(let i=1;i<n;i++) if(off[i]*10000+keys[i] >= off[ai]*10000+keys[ai]) ai = i;
+    }
+    for(let base = Y0-1-off[ai]; base <= Y0-off[ai]; base++){
+      assignYear(events[ai], base + off[ai]);
+      if((evEnd(events[ai]) - today) / 86400000 >= -slack) return off.map(o=>base+o);
+    }
+    return off.map(o=> Y0+1-off[ai]+o);
+  };
+  let bumps = 0, naturalOnly = true;   // 年をまたいだ回数と、それが年末→年始の自然なものだけか
+  const bump = (earlier, later)=>{ bumps++; if(!(earlier.a.m >= 10 && later.a.m <= 3)) naturalOnly = false; };
+  const seqYears = ()=>{
+    if(firstExp < 0){
+      const off = [0];
+      for(let i=1;i<n;i++){
+        const down = keys[i] < keys[i-1];
+        if(down) bump(events[i-1], events[i]);
+        off.push(off[i-1] + (down ? 1 : 0));
+      }
+      return align(off);
+    }
+    const yrs = new Array(n);
+    yrs[firstExp] = events[firstExp].y1;
+    assignYear(events[firstExp], yrs[firstExp]);
+    for(let i=firstExp+1; i<n; i++){
+      const ev = events[i], prev = events[i-1].date1;
+      let y = ev.y1 || prev.getFullYear(), g = 0;
+      assignYear(ev, y);
+      while(!ev.y1 && ev.date1 < prev && g++ < 3) assignYear(ev, ++y);
+      if(g) bump(events[i-1], ev);
+      yrs[i] = y;
+    }
+    for(let i=firstExp-1; i>=0; i--){
+      const ev = events[i], next = events[i+1].date1;
+      let y = next.getFullYear(), g = 0;
+      assignYear(ev, y);
+      while(ev.date1 > next && g++ < 3) assignYear(ev, --y);
+      if(g) bump(ev, events[i+1]);
+      yrs[i] = y;
+    }
+    return yrs;
+  };
+  const evaluate = years=>{
+    events.forEach((e,i)=>assignYear(e, years[i]));
+    let min = Infinity, max = -Infinity;
+    for(const e of events){ min = Math.min(min, +e.date1); max = Math.max(max, +evEnd(e)); }
+    return {years, v:orderViolations(events), span:(max-min)/86400000};
+  };
+
+  const seq = evaluate(seqYears());
+  let best = seq;
+  const trustSeq = seq.v===0 && (bumps===0 || (naturalOnly && seq.span <= 366));
+  if(!trustSeq){
+    for(const cut of Array.from(new Set(keys)).sort((a,b)=>a-b)){
+      const c = evaluate(align(keys.map(k=> k >= cut ? 0 : 1)));
+      if(c.v < best.v || (c.v===best.v && c.span < best.span)) best = c;
+    }
+  }
+  events.forEach((e,i)=>assignYear(e, best.years[i]));
+}
+
+/* 「9/28〜 内装工事」「〜11/6 内装工事」のように片側だけ書かれた期間を前後の予定から補う */
+function resolveOpenEnded(events, notes){
+  const sorted = events.slice().sort(byDate);
+  const constr = /(工事|施工|解体|造作|仕上|内装|設備|電気)/;
+  const filled = [];
+  for(const ev of events){
+    if(ev.kind!=="from" && ev.kind!=="until") continue;
+    if(MILESTONE_CATS.includes(ev.cat)){ ev.kind = ev.a.d != null ? "date" : "month"; assignYear(ev, ev.date1.getFullYear()); continue; }
+    if(ev.kind==="from"){
+      const later = sorted.filter(x=> x!==ev && x.date1 > ev.date1);
+      const stop = (constr.test(ev.text) && later.find(x=>MILESTONE_CATS.includes(x.cat) && x.cat!=="kickoff")) || later[0];
+      ev.date2 = stop ? addDays(stop.date1, -1) : ev.date1;
+    }else{
+      const end = ev.date1;
+      const kick = sorted.find(x=>x.cat==="kickoff" && x.date1 < end);
+      const before = sorted.filter(x=> x!==ev && x.kind!=="from" && x.kind!=="until" && evEnd(x) < end);
+      const prevEnd = before.reduce((mx,x)=> !mx || evEnd(x) > mx ? evEnd(x) : mx, null);
+      ev.date1 = constr.test(ev.text) && kick ? kick.date1 : prevEnd ? addDays(prevEnd, 1) : end;
+      ev.date2 = end;
+    }
+    ev.kind = "range"; ev.filled = true;
+    filled.push(ev.text || "予定");
+  }
+  if(filled.length) notes.push("開始日か終了日の片方だけが書かれた予定は、前後の予定から期間を補いました：" + filled.map(t=>"「"+t+"」").join(""));
+}
+
+function generateFromMemo(memo, today){
+  today = today || new Date();
+  const {events, nameGuess, durDays, skipped} = parseMemo(memo, today);
+  const warnings = [];
+  resolveYears(events, today);
+  resolveOpenEnded(events, warnings);
+
+  const evOpen = mainOpen(events);
+  const evKick = events.filter(e=>e.cat==="kickoff").sort(byDate)[0] || null;
+  const hands = events.filter(e=>e.cat==="handover").sort(byDate);
+  // 引渡し：着工後〜オープンまでの最後のもの（着工前のものは物件の引渡しとみなす）
+  const finalHands = hands.filter(h=> (!evKick || h.date1 >= evKick.date1) && (!evOpen || h.date1 <= evOpen.date1));
+  const evHand = finalHands.length ? finalHands[finalHands.length-1] : null;
+  const evComp = events.filter(e=>e.cat==="completion" && (!evKick || e.date1 >= evKick.date1)).sort(byDate)[0] || null;
 
   if(!evOpen) warnings.push("メモに「オープン」の日付が見つかりませんでした。見つかった日付だけで作成します。");
+  if(evOpen && hands.some(h=>h.date1 > evOpen.date1)) warnings.push("引き渡し日がオープン日より後になっています。日付を確認してください。");
 
-  let open = openDate;
+  let open = evOpen ? evOpen.date1 : null;
   let handover = evHand ? evHand.date1 : null;
 
   const bars = [];
   const pushBar = (text,start,end,color,vertical)=>bars.push({id:uid(),text,start:d2s(start),end:d2s(end),color,vertical:!!vertical});
   const monthLabel = d=> (d.getMonth()+1)+"月";
+  const kickStart = ev=> ev.kind==="month" && ev.a.q ? ev.pStart : ev.date1;
+  const pushIfFree = (text,start,end,color)=>{
+    const s = d2s(start), e = d2s(end);
+    if(!bars.some(b=> !(b.end < s || b.start > e))) pushBar(text,start,end,color);
+  };
 
   // メモが詳細（日付イベント4件以上 or 期間・個別予定あり）なら逆算補完せず、メモの内容だけで作る
-  const detailed = events.length >= 4 || events.some(e=>e.kind==="range" || ["other","completion"].includes(e.cat));
+  const detailed = events.length >= 4 || events.some(e=>e.kind==="range" || !["open","handover","kickoff","design","prep"].includes(e.cat));
 
   if(detailed){
     let ci = 0;
     const nextColor = ()=> PERIOD_COLORS[ci++ % PERIOD_COLORS.length];
     for(const ev of events){
-      if(ev.cat==="open"){ pushBar("OPEN", ev.date1, ev.date1, "#FFFF00", true); continue; }
-      if(ev.cat==="kickoff" && ev.kind!=="range"
-         && !events.some(e=>e!==ev && e.kind==="range" && e.date1<=ev.date1 && ev.date1<=e.date2)){
-        // 工事期間バー：着工 → 引渡（無ければ竣工、それも無ければオープン前日）まで同色で塗りつぶし
-        let kStart = ev.date1;
-        if(ev.kind==="month" && ev.jun){
-          const y=ev.date1.getFullYear(), m=ev.date1.getMonth();
-          kStart = ev.jun==="上旬" ? new Date(y,m,1) : ev.jun==="中旬" ? new Date(y,m,11) : new Date(y,m,21);
-        }
-        const endEv = evHand || evComp;
-        let kEnd = endEv ? endEv.date1 : (evOpen ? addDays(evOpen.date1,-1) : addDays(kStart,9));
-        if(kEnd < kStart) kEnd = kStart;
-        pushBar("工事期間", kStart, kEnd, nextColor());
+      if(ev.cat==="open"){
+        pushBar(ev===evOpen ? "OPEN" : (ev.text || "OPEN"), ev.date1, ev.date1, "#FFFF00", true);
         continue;
       }
+      if(ev===evKick && ev.kind!=="range"){
+        // 工事期間バー：着工 → 引渡（無ければ竣工、それも無ければ工期・オープン前日）まで同色で塗りつぶし
+        const kStart = kickStart(ev);
+        const endEv = evHand || evComp;
+        let kEnd = endEv ? (endEv.kind==="month" ? addDays(endEv.pStart,-1) : endEv.date1)
+                 : durDays ? addDays(kStart, durDays-1)
+                 : evOpen ? addDays(evOpen.date1,-1) : addDays(kStart,9);
+        if(kEnd < kStart) kEnd = kStart;
+        // メモに工事の内訳（期間）が書かれているときは、まとめのバーを重ねない
+        const inner = events.filter(e=>e!==ev && e.kind==="range" && e.date1<=kEnd && e.date2>=kStart);
+        let covered = 0;
+        for(let d = new Date(kStart); d <= kEnd; d = addDays(d,1)) if(inner.some(e=>e.date1<=d && d<=e.date2)) covered++;
+        const days = Math.round((kEnd-kStart)/86400000) + 1;
+        if(!inner.some(e=>e.date1<=ev.date1 && ev.date1<=e.date2) && covered < days/2){
+          pushBar("工事期間", kStart, kEnd, nextColor());
+          continue;
+        }
+      }
       // 「8/1〜8/12 図面UP」のように最終日に完了する予定は、手前を作業期間として分ける
-      if(ev.kind === "range" && DONE_RE.test(ev.text)){
+      if(ev.kind === "range" && !ev.filled && ev.a.d != null && ev.b.d != null && DONE_RE.test(ev.text)){
         const nm = milestoneWork(ev.text);
         const pEnd = addDays(ev.date2, -1);
         if(nm && pEnd >= ev.date1){
@@ -523,39 +901,34 @@ function generateFromMemo(memo){
           continue;
         }
       }
-      addCustomEvent(ev, bars, (ev.kind==="range"||ev.kind==="month") ? nextColor() : null);
+      addCustomEvent(ev, bars, (ev.kind==="range"||ev.kind==="month") ? nextColor() : null, ev===evHand);
     }
     bars.push(...fillPrepPeriods(bars, nextColor));
   }else{
     // 逆算モード：オープン日などの基点から標準工程を補完
-    if(open && !handover) handover = addDays(open,-14);
-    if(open && handover && handover > open){ handover = addDays(open,-14); warnings.push("引き渡し日がオープン日より後だったため、オープン2週間前に調整しました。"); }
-    const kickoff = evKick ? evKick.date1 : (handover ? addDays(handover,-42) : null);
+    if(open && !handover){
+      handover = addDays(open,-14);
+      if(hands.length) warnings.push("引き渡しはオープン2週間前として作成しました。");
+    }
+    const kickoff = evKick ? evKick.date1 : (handover ? addDays(handover, -(durDays || 42)) : null);
     const evDesign = events.filter(e=>e.cat==="design");
     const evPrep = events.filter(e=>e.cat==="prep");
 
-    // 設計・協議（メモ指定 or 着工2ヶ月前の月）
-    if(evDesign.length){
-      for(const ev of evDesign) addCustomEvent(ev, bars);
-    }else if(kickoff){
+    // 設計・協議／図面チェック・着工前準備：メモにあればそれを使い、無ければ着工2ヶ月前・前月に補う
+    for(const ev of evDesign) addCustomEvent(ev, bars);
+    for(const ev of evPrep) addCustomEvent(ev, bars);
+    if(!evDesign.length && kickoff){
       const m = new Date(kickoff.getFullYear(), kickoff.getMonth()-2, 1);
-      pushBar(monthLabel(m)+"\n内装協議・設計\nデザイナー・施工業者の確認", m, new Date(m.getFullYear(),m.getMonth()+1,0), "#FBE5D6");
+      pushIfFree(monthLabel(m)+"\n内装協議・設計\nデザイナー・施工業者の確認", m, new Date(m.getFullYear(),m.getMonth()+1,0), "#FBE5D6");
     }
-    // 図面チェック・着工前準備（メモ指定 or 着工前月）
-    if(evPrep.length){
-      for(const ev of evPrep) addCustomEvent(ev, bars);
-    }else if(kickoff){
+    if(!evPrep.length && kickoff){
       const m = new Date(kickoff.getFullYear(), kickoff.getMonth()-1, 1);
-      pushBar(monthLabel(m)+"\n図面チェック\n着工前書類\n工事発注", m, new Date(m.getFullYear(),m.getMonth()+1,0), "#FBE5D6");
+      pushIfFree(monthLabel(m)+"\n図面チェック\n着工前書類\n工事発注", m, new Date(m.getFullYear(),m.getMonth()+1,0), "#FBE5D6");
     }
     // 工事期間：着工 → 引渡まで同色で塗りつぶし
     if(kickoff){
-      let kStart = kickoff;
-      if(evKick && evKick.kind==="month" && evKick.jun){
-        const y=kickoff.getFullYear(), m=kickoff.getMonth();
-        kStart = evKick.jun==="上旬" ? new Date(y,m,1) : evKick.jun==="中旬" ? new Date(y,m,11) : new Date(y,m,21);
-      }
-      let kEnd = handover && handover >= kStart ? handover : addDays(kStart,9);
+      const kStart = evKick ? kickStart(evKick) : kickoff;
+      const kEnd = handover && handover >= kStart ? handover : addDays(kStart, (durDays || 10) - 1);
       pushBar("工事期間", kStart, kEnd, "#DEEBF7");
     }
     // 引き渡し・各種検査
@@ -564,16 +937,38 @@ function generateFromMemo(memo){
     if(open) pushBar("OPEN", open, open, "#FFFF00", true);
   }
 
-  bars.sort((a,b)=> a.start < b.start ? -1 : 1);
+  bars.sort((a,b)=> a.start < b.start ? -1 : a.start > b.start ? 1 : (a.vertical?1:0) - (b.vertical?1:0));
 
   if(!bars.length) warnings.push("日付を読み取れませんでした。メモの書き方を確認してください（例：9/1 オープン）。");
+  if(skipped.length) warnings.push("日付を読み取れず、反映していない行があります：" + skipped.slice(0,4).map(t=>"「"+t+"」").join("") + (skipped.length > 4 ? " ほか" : ""));
+
+  const packed = packLanes(bars);
+  if(packed.length > 1) warnings.push("日付が重なる予定があるため、行を分けて表示しています。");
 
   return {
     name: nameGuess,
     openDate: open? d2s(open):"", handoverDate: handover? d2s(handover):"",
-    lanes:[{id:uid(), label:"工事関係", bars}],
+    lanes: packed.map((bs,i)=>({id:uid(), label:"工事関係" + (i ? "①②③④⑤⑥⑦⑧⑨"[i] || "" : ""), bars:bs})),
     warnings
   };
+}
+
+/* 同じ行に置くと隠れてしまう予定（期間同士の重なり・同じ日のマーカー）を別の行へ振り分ける */
+function packLanes(bars){
+  const lanes = [[]];
+  const hit = (a,b)=> !(a.end < b.start || a.start > b.end);
+  const clash = (a,b)=>{
+    if(!hit(a,b)) return false;
+    if(a.vertical === b.vertical) return true;
+    const r = a.vertical ? b : a, mk = a.vertical ? a : b;
+    return r.start >= mk.start && r.end <= mk.end;   // 期間がマーカーに完全に隠れる
+  };
+  for(const b of bars){
+    let lane = lanes.find(l=> !l.some(x=>clash(x,b)));
+    if(!lane){ lane = []; lanes.push(lane); }
+    lane.push(b);
+  }
+  return lanes;
 }
 
 /* マイルストーン名から、その手前に必要な作業期間の名前を導く。
@@ -607,27 +1002,23 @@ function fillPrepPeriods(bars, nextColor){
     const gs = d2s(addDays(s2d(prevEnd), 1));
     const ge = d2s(addDays(s2d(mk.start), -1));
     if(gs > ge) return;
-    if((s2d(ge) - s2d(gs)) / 86400000 + 1 < 2) return;          // 1日だけの隙間は埋めない
+    const len = (s2d(ge) - s2d(gs)) / 86400000 + 1;
+    if(len < 2 || len > 35) return;          // 1日だけの隙間や、長すぎる空白は埋めない
     if(bars.concat(add).some(b => !(b.end < gs || b.start > ge))) return;  // 既に何かある
     add.push({id:uid(), text:nm+"期間", start:gs, end:ge, color:nextColor(), vertical:false});
   });
   return add;
 }
 
-function addCustomEvent(ev, bars, periodColor){
+function addCustomEvent(ev, bars, periodColor, isHandover){
   const text = ev.text || "予定";
   if(ev.kind==="month"){
-    const y=ev.date1.getFullYear(), m=ev.date1.getMonth();
-    let start,end;
-    if(ev.jun==="上旬"){ start=new Date(y,m,1); end=new Date(y,m,10); }
-    else if(ev.jun==="中旬"){ start=new Date(y,m,11); end=new Date(y,m,20); }
-    else if(ev.jun==="下旬"){ start=new Date(y,m,21); end=new Date(y,m+1,0); }
-    else{ start=new Date(y,m,1); end=new Date(y,m+1,0); }
-    bars.push({id:uid(), text:(m+1)+"月"+(ev.jun||"")+"\n"+text, start:d2s(start), end:d2s(end), color:periodColor||"#FBE5D6", vertical:false});
+    bars.push({id:uid(), text:tokLabel(ev.a)+"\n"+text, start:d2s(ev.pStart), end:d2s(ev.pEnd), color:periodColor||"#FBE5D6", vertical:false});
   }else if(ev.kind==="range"){
-    bars.push({id:uid(), text, start:d2s(ev.date1), end:d2s(ev.date2), color:periodColor||"#DEEBF7", vertical:false});
+    const approx = !ev.filled && (ev.a.d == null || ev.b.d == null);
+    bars.push({id:uid(), text:(approx ? tokLabel(ev.a)+"〜"+tokLabel(ev.b)+"\n" : "")+text, start:d2s(ev.date1), end:d2s(ev.date2), color:periodColor||"#DEEBF7", vertical:false});
   }else{
-    const color = ev.cat==="handover" ? "#FFFF00" : "#EDEDED";
+    const color = (isHandover || (isHandover===undefined && ev.cat==="handover")) ? "#FFFF00" : "#EDEDED";
     bars.push({id:uid(), text, start:d2s(ev.date1), end:d2s(ev.date1), color, vertical:true});
   }
 }
